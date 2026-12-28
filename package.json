@@ -66,7 +66,7 @@
     "dompurify": "^3.5.0",
     "ical.js": "^2.2.1",
     "marked": "^18.3.0",
-    "rdflib": "^2.4.1"
+    "rdflib": "^2.4.2"
   },
   "peerDependencies": {
     "@comunica/query-sparql": "^5.1.3",
