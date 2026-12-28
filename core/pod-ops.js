@@ -60,7 +60,8 @@ export function withTimeout(fetchFn, ms = 30000) {
 
 async function fetchContainerRaw(url, fetchFn) {
   const timedFetch = withTimeout(fetchFn, 30000);
-  const resp = await timedFetch(url, { headers: { Accept: 'text/turtle' } });
+  // no-cache: always ask the pod, never reuse the browser's saved listing.
+  const resp = await timedFetch(url, { headers: { Accept: 'text/turtle' }, cache: 'no-cache' });
   if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
   const text = await resp.text();
 

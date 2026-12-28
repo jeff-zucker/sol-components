@@ -729,6 +729,13 @@ class SolPodOps extends HTMLElement {
     body.appendChild(row);
   }
 
+  // True when the folder at dirUrl already holds a file or folder called name.
+  async _nameInUse(dirUrl, name) {
+    const items = await fetchContainer(dirUrl, this._fetchFor(dirUrl));
+    const encoded = encodeURIComponent(name);
+    return items.some((i) => i.displayName === name || i.name === name || i.name === encoded);
+  }
+
   // ── Rename tab ──────────────────────────────────────────────────────
 
   _tabRename(item, body, footer, actions) {
@@ -748,18 +755,26 @@ class SolPodOps extends HTMLElement {
       const encodedNew = encodeURIComponent(newName);
       try {
         const fetchFn = this._fetchFor(item.url);
+        const parentUrl = item.url.slice(0, item.url.replace(/\/$/, '').lastIndexOf('/') + 1);
+        // Never rename onto a name the folder already holds.
+        if (await this._nameInUse(parentUrl, newName)) throw new Error('that name is already in use');
         if (item.isContainer) {
-          const parentUrl = item.url.slice(0, item.url.slice(0, -1).lastIndexOf('/') + 1);
           const fetchFnForUrl = (u) => this._fetchFor(u);
-          await copyFolder(item.url, parentUrl, encodedNew, fetchFnForUrl, msg => this._emitStatus(msg, ''));
+          const copied = await copyFolder(item.url, parentUrl, encodedNew, fetchFnForUrl, msg => this._emitStatus(msg, ''));
+          // The original goes only once every item is under the new name.
+          if (!copied.success) {
+            throw new Error(copied.error
+              || (copied.failed === 1 ? '1 item could not be copied' : `${copied.failed} items could not be copied`));
+          }
           await deleteFolder(item.url, fetchFnForUrl);
         } else {
-          const containerUrl = item.url.substring(0, item.url.lastIndexOf('/') + 1);
-          const newUrl = containerUrl + encodedNew;
+          const newUrl = parentUrl + encodedNew;
           const resp = await fetchFn(item.url);
           if (!resp.ok) throw new Error(`Read failed: ${resp.status}`);
           const blob = await resp.blob();
-          await fetchFn(newUrl, { method: 'PUT', headers: { 'Content-Type': contentTypeFor(newName) }, body: blob });
+          const put = await fetchFn(newUrl, { method: 'PUT', headers: { 'Content-Type': contentTypeFor(newName) }, body: blob });
+          // The original goes only once the copy has arrived.
+          if (!put.ok) throw new Error(`${put.status}`);
           await fetchFn(item.url, { method: 'DELETE' });
         }
         this._emitStatus('Renamed.', 'success');
@@ -823,11 +838,12 @@ class SolPodOps extends HTMLElement {
       for (const file of files) {
         try {
           const fetchFn = this._fetchFor(item.url);
-          await fetchFn(item.url + file.name, {
+          const resp = await fetchFn(item.url + file.name, {
             method: 'PUT',
             headers: { 'Content-Type': file.type || contentTypeFor(file.name) },
             body: file,
           });
+          if (!resp.ok) throw new Error(`${resp.status}`);
         } catch (e) { this._emitStatus(`Upload failed: ${e.message}`, 'error'); return; }
       }
       this._emitStatus('Uploaded.', 'success');
@@ -859,11 +875,14 @@ class SolPodOps extends HTMLElement {
       if (!name) return;
       try {
         const fetchFn = this._fetchFor(item.url);
-        await fetchFn(item.url + name, {
+        // Never create over a name the folder already holds.
+        if (await this._nameInUse(item.url, name)) throw new Error('that name is already in use');
+        const resp = await fetchFn(item.url + name, {
           method: 'PUT',
           headers: { 'Content-Type': contentTypeFor(name) },
           body: contentTA.value,
         });
+        if (!resp.ok) throw new Error(`${resp.status}`);
         this._emitStatus('Created.', 'success');
         this._emitNavigate(item);
       } catch (e) { this._emitStatus(`Create failed: ${e.message}`, 'error'); }

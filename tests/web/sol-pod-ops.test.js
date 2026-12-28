@@ -266,6 +266,33 @@ const folder = (url, name) => ({ url, name, displayName: name, isContainer: true
 const btnByText = (root, text) =>
   [...root.querySelectorAll('button')].find(b => b.textContent.includes(text));
 
+// A fake pod: GET of a listed folder returns its turtle listing, any other
+// GET returns file content; a write succeeds unless `refuse` says otherwise.
+function podFetch({ listings = {}, refuse = () => false } = {}) {
+  const calls = [];
+  const fn = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    calls.push(`${method} ${url}`);
+    if (method === 'GET') {
+      const text = url in listings ? listings[url] : 'file-content';
+      return {
+        ok: true, status: 200, statusText: 'OK',
+        text: async () => text,
+        blob: async () => ({ type: '', size: text.length }),
+      };
+    }
+    const no = refuse(method, url);
+    return { ok: !no, status: no ? 403 : 201, statusText: no ? 'Forbidden' : 'Created' };
+  };
+  fn.calls = calls;
+  return fn;
+}
+const ttl = (dir, ...names) => (names.length
+  ? `<${dir}> <http://www.w3.org/ns/ldp#contains> ${names.map((n) => `<${dir}${n}>`).join(', ')} .`
+  : '');
+const DOCS = 'https://pod.example/docs/';
+const SRC = DOCS + 'old/';
+
 // ── Rename tab ──────────────────────────────────────────────────────────────
 
 describe('SolPodOps — _tabRename', () => {
@@ -310,6 +337,107 @@ describe('SolPodOps — _tabRename', () => {
     btnByText(c.body, 'Rename').click();
     await flush(3);
     expect(status.type).toBe('error');
+  });
+
+  test('a refused copy leaves the original file in place', async () => {
+    const fetchFn = opsFetch({ writeOk: false });
+    const el = mkOps(fetchFn);
+    const c = cells();
+    const events = [];
+    el.addEventListener('sol-status', (e) => events.push(['status', e.detail]));
+    el.addEventListener('sol-navigate', () => events.push(['navigate']));
+
+    el._tabRename(file('https://pod.example/docs/old.txt', 'old.txt'), c.body, c.footer, c.actions);
+    c.body.querySelector('input').value = 'new.txt';
+    btnByText(c.body, 'Rename').click();
+    await flush(3);
+
+    const methods = fetchFn.calls.map(x => `${x.method} ${x.url}`);
+    expect(methods).toContain('PUT https://pod.example/docs/new.txt');
+    expect(fetchFn.calls.some(x => x.method === 'DELETE')).toBe(false);
+    expect(events).toContainEqual(['status', { message: 'Rename failed: 403', type: 'error' }]);
+    expect(events).not.toContainEqual(['navigate']);
+  });
+
+  // Fill the Rename tab for `item`, press Rename, and collect what happened.
+  async function rename(fetchFn, item, newName) {
+    const el = mkOps(fetchFn);
+    const c = cells();
+    const events = [];
+    el.addEventListener('sol-status', (e) => events.push(['status', e.detail]));
+    el.addEventListener('sol-navigate', () => events.push(['navigate']));
+    el._tabRename(item, c.body, c.footer, c.actions);
+    c.body.querySelector('input').value = newName;
+    btnByText(c.body, 'Rename').click();
+    await flush(10);
+    return events;
+  }
+
+  test('a folder is not deleted when one of its items did not copy', async () => {
+    const fetchFn = podFetch({
+      listings: { [DOCS]: ttl(DOCS, 'old/'), [SRC]: ttl(SRC, 'a.txt', 'b.txt') },
+      refuse: (method, url) => method === 'PUT' && url === DOCS + 'new/b.txt',
+    });
+    const events = await rename(fetchFn, folder(SRC, 'old'), 'new');
+
+    expect(fetchFn.calls).toContain(`PUT ${DOCS}new/a.txt`);
+    expect(fetchFn.calls.some((x) => x.startsWith('DELETE'))).toBe(false);
+    expect(events).toContainEqual(
+      ['status', { message: 'Rename failed: 1 item could not be copied', type: 'error' }]);
+    expect(events).not.toContainEqual(['navigate']);
+  });
+
+  test('a folder whose items all copied is renamed and the original removed', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'old/'), [SRC]: ttl(SRC, 'a.txt') } });
+    const events = await rename(fetchFn, folder(SRC, 'old'), 'new');
+
+    expect(fetchFn.calls).toContain(`PUT ${DOCS}new/a.txt`);
+    expect(fetchFn.calls).toContain(`DELETE ${SRC}a.txt`);
+    expect(fetchFn.calls).toContain(`DELETE ${SRC}`);
+    expect(events).toContainEqual(['status', { message: 'Renamed.', type: 'success' }]);
+    expect(events).toContainEqual(['navigate']);
+  });
+
+  // A name already in use is refused before anything is written or deleted.
+  const inUse = ['status', { message: 'Rename failed: that name is already in use', type: 'error' }];
+  const wroteNothing = (fetchFn) => fetchFn.calls.every((x) => x.startsWith('GET'));
+
+  test('a file is not renamed onto another file', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'old.txt', 'other.txt') } });
+    const events = await rename(fetchFn, file(DOCS + 'old.txt', 'old.txt'), 'other.txt');
+    expect(wroteNothing(fetchFn)).toBe(true);
+    expect(events).toEqual([inUse]);
+  });
+
+  test('a file is not renamed onto a folder of that name', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'old.txt', 'taken/') } });
+    const events = await rename(fetchFn, file(DOCS + 'old.txt', 'old.txt'), 'taken');
+    expect(wroteNothing(fetchFn)).toBe(true);
+    expect(events).toEqual([inUse]);
+  });
+
+  test('a folder is not renamed onto another folder', async () => {
+    const fetchFn = podFetch({
+      listings: { [DOCS]: ttl(DOCS, 'old/', 'kept/'), [SRC]: ttl(SRC, 'a.txt') },
+    });
+    const events = await rename(fetchFn, folder(SRC, 'old'), 'kept');
+    expect(wroteNothing(fetchFn)).toBe(true);
+    expect(events).toEqual([inUse]);
+  });
+
+  test('a name the pod lists in encoded form still counts as in use', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'old.txt', 'a%20b.txt') } });
+    const events = await rename(fetchFn, file(DOCS + 'old.txt', 'old.txt'), 'a b.txt');
+    expect(wroteNothing(fetchFn)).toBe(true);
+    expect(events).toEqual([inUse]);
+  });
+
+  test('the folder is asked for its current list before a rename', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'old.txt') } });
+    await rename(fetchFn, file(DOCS + 'old.txt', 'old.txt'), 'new.txt');
+    expect(fetchFn.calls[0]).toBe(`GET ${DOCS}`);
+    expect(fetchFn.calls).toContain(`PUT ${DOCS}new.txt`);
+    expect(fetchFn.calls).toContain(`DELETE ${DOCS}old.txt`);
   });
 });
 
@@ -373,6 +501,71 @@ describe('SolPodOps — _tabNewFile', () => {
     btnByText(c.body, 'Create File').click();
     await flush(3);
     expect(fetchFn.calls).toHaveLength(0);
+  });
+
+  test('a create the pod refuses is reported, not announced as Created', async () => {
+    const fetchFn = opsFetch({ writeOk: false });
+    const el = mkOps(fetchFn);
+    const c = cells();
+    const events = [];
+    el.addEventListener('sol-status', (e) => events.push(['status', e.detail]));
+    el.addEventListener('sol-navigate', () => events.push(['navigate']));
+
+    el._tabNewFile(folder('https://pod.example/docs/', 'docs'), c.body, c.footer, c.actions);
+    c.body.querySelector('.modal-input').value = 'fresh.ttl';
+    btnByText(c.body, 'Create File').click();
+    await flush(3);
+
+    expect(events).toEqual([['status', { message: 'Create failed: 403', type: 'error' }]]);
+  });
+
+  test('a file is not created over a name already in use', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'note.txt', 'a%20b.txt', 'taken/') } });
+    for (const name of ['note.txt', 'a b.txt', 'taken']) {
+      const el = mkOps(fetchFn);
+      const c = cells();
+      const events = [];
+      el.addEventListener('sol-status', (e) => events.push(['status', e.detail]));
+      el.addEventListener('sol-navigate', () => events.push(['navigate']));
+
+      el._tabNewFile(folder(DOCS, 'docs'), c.body, c.footer, c.actions);
+      c.body.querySelector('.modal-input').value = name;
+      btnByText(c.body, 'Create File').click();
+      await flush(6);
+
+      expect(events).toEqual([['status', { message: 'Create failed: that name is already in use', type: 'error' }]]);
+    }
+    expect(fetchFn.calls.every((x) => x.startsWith('GET'))).toBe(true);
+  });
+
+  test('a new name is created after the folder is asked for its list', async () => {
+    const fetchFn = podFetch({ listings: { [DOCS]: ttl(DOCS, 'note.txt') } });
+    const el = mkOps(fetchFn);
+    const c = cells();
+    el._tabNewFile(folder(DOCS, 'docs'), c.body, c.footer, c.actions);
+    c.body.querySelector('.modal-input').value = 'fresh.txt';
+    btnByText(c.body, 'Create File').click();
+    await flush(6);
+    expect(fetchFn.calls).toEqual([`GET ${DOCS}`, `PUT ${DOCS}fresh.txt`]);
+  });
+
+  test('an upload the pod refuses is reported, not announced as Uploaded', async () => {
+    const fetchFn = opsFetch({ writeOk: false });
+    const el = mkOps(fetchFn);
+    const c = cells();
+    const events = [];
+    el.addEventListener('sol-status', (e) => events.push(['status', e.detail]));
+    el.addEventListener('sol-navigate', () => events.push(['navigate']));
+
+    el._tabNewFile(folder('https://pod.example/docs/', 'docs'), c.body, c.footer, c.actions);
+    Object.defineProperty(c.body.querySelector('input[type="file"]'), 'files', {
+      value: [new File(['x'], 'up.txt', { type: 'text/plain' })],
+    });
+    btnByText(c.body, 'Upload').click();
+    await flush(3);
+
+    expect(fetchFn.calls).toContainEqual({ url: 'https://pod.example/docs/up.txt', method: 'PUT' });
+    expect(events).toEqual([['status', { message: 'Upload failed: 403', type: 'error' }]]);
   });
 });
 

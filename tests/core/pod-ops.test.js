@@ -265,6 +265,13 @@ describe('fetchContainer', () => {
       .rejects.toThrow(/404/);
   });
 
+  test('asks the pod every time, never reusing a saved listing', async () => {
+    let opts;
+    await fetchContainer(CU, async (_url, o) => { opts = o; return res(listing); });
+    expect(opts.cache).toBe('no-cache');
+    expect(opts.headers.Accept).toBe('text/turtle');
+  });
+
   test('infers a contentType from the extension (turtle for containers)', async () => {
     const items = await fetchContainer(CU, async () => res(listing));
     const byName = Object.fromEntries(items.map(i => [i.name, i]));
